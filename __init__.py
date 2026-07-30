@@ -1,12 +1,14 @@
 bl_info = {
     "name": "Flexporter FLX format",
     "author": "",
-    "version": (1, 0, 0),
+    "version": (1, 1, 0),
     "blender": (4, 2, 0),
     "location": "File > Import/Export",
     "description": "Import/Export Flexporter .flx 3D files",
     "category": "Import-Export",
 }
+
+import traceback
 
 import bpy
 from bpy.props import StringProperty, BoolProperty
@@ -22,25 +24,36 @@ class IMPORT_OT_flx(bpy.types.Operator, ImportHelper):
     filename_ext = ".flx"
     filter_glob: StringProperty(default="*.flx", options={'HIDDEN'})
 
-    apply_transform: BoolProperty(
-        name="Apply Transform",
-        description="Apply PRS transform to vertices (world space)",
-        default=True,
-    )
     search_textures: BoolProperty(
         name="Search Textures",
         description="Search for texture files relative to the .flx file",
         default=True,
     )
+    import_bone_meshes: BoolProperty(
+        name="Import Bone Meshes",
+        description="Also import skeleton bone geometry as mesh objects "
+                    "(otherwise bones become armature bones only)",
+        default=False,
+    )
 
     def execute(self, context):
         from . import import_flx
-        return import_flx.load(context, self.filepath, self.apply_transform, self.search_textures)
+        try:
+            return import_flx.load(
+                context, self.filepath,
+                search_textures=self.search_textures,
+                import_bone_meshes=self.import_bone_meshes,
+                operator=self,
+            )
+        except Exception as exc:
+            traceback.print_exc()
+            self.report({'ERROR'}, f"FLX import failed: {exc}")
+            return {'CANCELLED'}
 
     def draw(self, context):
         layout = self.layout
-        layout.prop(self, "apply_transform")
         layout.prop(self, "search_textures")
+        layout.prop(self, "import_bone_meshes")
 
 
 class EXPORT_OT_flx(bpy.types.Operator, ExportHelper):
@@ -60,7 +73,13 @@ class EXPORT_OT_flx(bpy.types.Operator, ExportHelper):
 
     def execute(self, context):
         from . import export_flx
-        return export_flx.save(context, self.filepath, self.selected_only)
+        try:
+            return export_flx.save(context, self.filepath, self.selected_only,
+                                   operator=self)
+        except Exception as exc:
+            traceback.print_exc()
+            self.report({'ERROR'}, f"FLX export failed: {exc}")
+            return {'CANCELLED'}
 
     def draw(self, context):
         layout = self.layout

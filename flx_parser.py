@@ -20,48 +20,6 @@ def flx_floats(line):
 
 
 # ─────────────────────────────────────────────
-# Quaternion / transform math
-# ─────────────────────────────────────────────
-def quat_to_matrix3(qx, qy, qz, qw):
-    """Return 3x3 rotation matrix from quaternion.
-    Conjugates the quaternion to convert from Max's row-vector convention
-    to column-vector convention (M * v)."""
-    x, y, z, w = -qx, -qy, -qz, qw
-    return [
-        [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
-        [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
-        [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
-    ]
-
-
-def mat3_mul_vec3(m, v):
-    return [
-        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
-        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
-        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
-    ]
-
-
-def transform_vertex(pos, rot_mat, scale, pivot_pos, node_pos):
-    """Apply Flexporter PRS (Pivot + Scale + Rotation + Translation)."""
-    v = [pos[i] - pivot_pos[i] for i in range(3)]
-    v = [v[i] * scale[i] for i in range(3)]
-    v = mat3_mul_vec3(rot_mat, v)
-    v = [v[i] + node_pos[i] for i in range(3)]
-    return v
-
-
-def transform_normal(n, rot_mat):
-    """Rotate a normal (no scale/translate)."""
-    return mat3_mul_vec3(rot_mat, n)
-
-
-def zup_to_yup(v):
-    """Convert 3ds Max Z-up coordinate to Blender/OBJ Y-up: (x, z, -y)."""
-    return (v[0], v[2], -v[1])
-
-
-# ─────────────────────────────────────────────
 # Data structures
 # ─────────────────────────────────────────────
 @dataclass
@@ -90,6 +48,20 @@ class NodeTransform:
 
 
 @dataclass
+class SkinData:
+    """Per-vertex bone bindings of a (Skin) mesh.
+
+    Influences are stored flat: vertex i owns bones_per_vertex[i] consecutive
+    entries of bone_ids / weights / offsets. bone_ids are Character Studio
+    IDs (CSID), offsets are the vertex position expressed in bone space.
+    """
+    bones_per_vertex: list = field(default_factory=list)
+    bone_ids: list = field(default_factory=list)
+    weights: list = field(default_factory=list)
+    offsets: list = field(default_factory=list)
+
+
+@dataclass
 class GeomObject:
     name: str = "mesh"
     node_id: int = 0
@@ -97,6 +69,14 @@ class GeomObject:
     transform: NodeTransform = field(default_factory=NodeTransform)
     submeshes: list = field(default_factory=list)
     geometry: ConsolidatedGeometry = field(default_factory=ConsolidatedGeometry)
+    is_skin: bool = False
+    is_skeleton: bool = False
+    is_instance: bool = False
+    char_id: int = -1
+    csid: int = -1
+    skin: SkinData = None
+    # (csid, parent_csid) pairs from "Skeletal information:", parent -1 = root
+    skeleton_pairs: list = field(default_factory=list)
 
 
 @dataclass
@@ -171,6 +151,16 @@ class Controller:
 
 
 @dataclass
+class Motion:
+    """One MOTIONS record: bone-keyed animation for a character."""
+    char_id: int = 0
+    name: str = ""
+    local_prs: bool = True
+    # csid -> list of ((tx, ty, tz), (qx, qy, qz, qw)) per frame
+    bones: dict = field(default_factory=dict)
+
+
+@dataclass
 class FLXScene:
     objects: list = field(default_factory=list)
     helpers: list = field(default_factory=list)
@@ -179,9 +169,11 @@ class FLXScene:
     textures: dict = field(default_factory=dict)
     materials: dict = field(default_factory=dict)
     controllers: list = field(default_factory=list)
+    motions: list = field(default_factory=list)
     first_frame: int = 0
     last_frame: int = 0
     frame_rate: int = 30
+    has_banner: bool = False
 
 
 # ─────────────────────────────────────────────
@@ -251,6 +243,34 @@ class LineStream:
                 break
         return result
 
+    def read_float_stream(self, count):
+        """Read a flat stream of floats wrapped over multiple lines."""
+        result = []
+        while not self.at_end() and len(result) < count:
+            line = self.lines[self.pos].strip()
+            if line == '' or self.is_separator(line):
+                break
+            try:
+                result.extend(flx_floats(line))
+                self.pos += 1
+            except ValueError:
+                break
+        return result[:count]
+
+
+# Tokens that terminate a record: a new record label or a section header.
+RECORD_LABELS = ('GeomObject:', 'Helper:', 'Camera:', 'Light:', 'Shape:',
+                 'Space warp:', 'Texture:', 'Material:', 'Controller:',
+                 'Motion for character:')
+SECTION_HEADERS = ('MESHES', 'CAMERAS', 'LIGHTS', 'SHAPES', 'HELPERS',
+                   'TEXTURES', 'MATERIALS', 'CONTROLLERS', 'SPACE WARPS',
+                   'MOTIONS')
+
+
+def is_record_boundary(line):
+    """True if this line starts a different record or section."""
+    return line.startswith(RECORD_LABELS) or line in SECTION_HEADERS
+
 
 # ─────────────────────────────────────────────
 # Section parsers
@@ -260,16 +280,13 @@ def parse_topology(stream):
     nb_submeshes = 0
     while not stream.at_end():
         line = stream.peek().strip()
-        if line.startswith('Nb faces:'):
-            stream.pos += 1
-        elif line.startswith('Nb submeshes:'):
+        if line.startswith('Nb submeshes:'):
             nb_submeshes = int(line.split(':')[1].strip())
             stream.pos += 1
             break
-        elif line == '' or stream.is_separator(line):
-            stream.pos += 1
-        else:
-            stream.pos += 1
+        if is_record_boundary(line):
+            return []
+        stream.pos += 1
     stream.skip_blank()
 
     submeshes = []
@@ -314,7 +331,8 @@ def parse_topology(stream):
             stream.pos += 1
 
     while not stream.at_end():
-        if stream.peek().strip() == 'GEOMETRY':
+        line = stream.peek().strip()
+        if line == 'GEOMETRY' or is_record_boundary(line):
             break
         stream.pos += 1
 
@@ -341,6 +359,8 @@ def parse_geometry(stream):
             nb_tverts = int(line.split(':')[1].strip())
             stream.pos += 1
             break
+        elif is_record_boundary(line):
+            return geom
         else:
             stream.pos += 1
     stream.skip_blank()
@@ -384,32 +404,40 @@ def parse_geometry(stream):
         geom.vertex_colors = stream.read_float_tuples(count, 3)
     stream.skip_blank()
 
-    # Vertex alpha (optional)
+    # Vertex alpha (optional) — values may be packed several per line
     line = stream.peek()
     if line and line.strip().startswith('Vertex alpha:'):
         m = re.search(r'\((\d+)\)', line.strip())
         count = int(m.group(1)) if m else nb_verts
         stream.pos += 1
-        alphas = []
-        while not stream.at_end() and len(alphas) < count:
-            al = stream.lines[stream.pos].strip()
-            if al == '' or stream.is_separator(al):
-                break
-            try:
-                alphas.append(flx_float(al))
-                stream.pos += 1
-            except ValueError:
-                break
-        geom.vertex_alpha = alphas
+        geom.vertex_alpha = stream.read_float_stream(count)
     stream.skip_blank()
 
     while not stream.at_end():
         line = stream.peek().strip()
-        if line == 'MATERIALS' or stream.is_separator(line) or line.startswith('GeomObject:'):
+        if line == 'MATERIALS' or stream.is_separator(line) or is_record_boundary(line):
             break
         stream.pos += 1
 
     return geom
+
+
+def parse_skeleton_pairs(stream, nb_bones):
+    """Read the (CSID, parent CSID) pairs of a 'Skeletal information:' block."""
+    pairs = []
+    line = stream.peek()
+    if line and line.strip().startswith('('):  # "(CSID, parent CSID)" legend
+        stream.pos += 1
+    while not stream.at_end() and len(pairs) < nb_bones:
+        parts = stream.peek().strip().split()
+        try:
+            csid, parent = int(parts[0]), int(parts[1])
+        except (ValueError, IndexError):
+            break
+        # Root parent is written as 0xFFFFFFFF
+        pairs.append((csid, -1 if parent == 0xFFFFFFFF else parent))
+        stream.pos += 1
+    return pairs
 
 
 def parse_geom_object(stream):
@@ -419,8 +447,16 @@ def parse_geom_object(stream):
     line = stream.advance().strip()
     obj.name = line.split(':', 1)[1].strip()
 
+    skin = SkinData()
     while not stream.at_end():
         line = stream.peek().strip()
+        if line == 'CONSOLIDATION':
+            stream.pos += 1
+            break
+        if is_record_boundary(line):
+            # Record without a CONSOLIDATION block (e.g. camera targets,
+            # zero-face meshes): stop here so we don't swallow the next record.
+            break
         if line.startswith('NodeID:'):
             obj.node_id = int(line.split(':')[1].strip())
         elif line.startswith('ParentNodeID:'):
@@ -441,12 +477,49 @@ def parse_geom_object(stream):
             vals = flx_floats(line.split(':', 1)[1])
             if len(vals) >= 3:
                 xform.pivot_position = tuple(vals[:3])
-        elif line == 'CONSOLIDATION':
+        elif line == '(Skin)':
+            obj.is_skin = True
+        elif line == '(Skeleton object)':
+            obj.is_skeleton = True
+        elif line == '(Instance object)':
+            obj.is_instance = True
+        elif line.startswith('CharID:'):
+            obj.char_id = int(line.split(':')[1].strip())
+        elif line.startswith('CSID:'):
+            obj.csid = int(line.split(':')[1].strip())
+        elif line == 'Bones Nb:':
             stream.pos += 1
-            break
+            skin.bones_per_vertex = stream.read_int_block()
+            continue
+        elif line == 'Bones ID:':
+            stream.pos += 1
+            skin.bone_ids = stream.read_int_block()
+            continue
+        elif line == 'Weights:':
+            stream.pos += 1
+            nb = sum(skin.bones_per_vertex) or len(skin.bone_ids)
+            skin.weights = stream.read_float_stream(nb)
+            continue
+        elif line == 'Offset vectors:':
+            stream.pos += 1
+            nb = sum(skin.bones_per_vertex) or len(skin.bone_ids)
+            flat = stream.read_float_stream(nb * 3)
+            skin.offsets = [tuple(flat[i:i + 3]) for i in range(0, len(flat) - 2, 3)]
+            continue
+        elif line.startswith('Skeletal information:'):
+            m = re.search(r'(\d+)\s+bones', line)
+            stream.pos += 1
+            obj.skeleton_pairs = parse_skeleton_pairs(stream, int(m.group(1)) if m else 0)
+            continue
         stream.pos += 1
 
     obj.transform = xform
+    if obj.is_skin and skin.bone_ids:
+        if not skin.bones_per_vertex:
+            # One-bone-per-vertex layout: implicit weight 1.0
+            skin.bones_per_vertex = [1] * len(skin.bone_ids)
+            skin.weights = [1.0] * len(skin.bone_ids)
+        obj.skin = skin
 
     stream.skip_blank()
     line = stream.peek()
@@ -462,9 +535,7 @@ def parse_geom_object(stream):
 
     while not stream.at_end():
         line = stream.peek().strip()
-        if stream.is_separator(line) or line.startswith('GeomObject:'):
-            break
-        if line == 'TEXTURES' or line == 'CONTROLLERS':
+        if stream.is_separator(line) or is_record_boundary(line):
             break
         stream.pos += 1
 
@@ -764,7 +835,8 @@ def parse_controllers(stream):
                         except ValueError:
                             break
 
-                    # Parse into AnimSample objects
+                    # Parse into AnimSample objects (bounded by declared count)
+                    all_floats = all_floats[:needed]
                     for i in range(0, len(all_floats) - 9, 10):
                         sample = AnimSample(
                             position=(all_floats[i], all_floats[i+1], all_floats[i+2]),
@@ -781,6 +853,50 @@ def parse_controllers(stream):
     return controllers
 
 
+def parse_motions(stream):
+    """Parse the MOTIONS section into Motion records."""
+    motions = []
+    motion = None
+
+    while not stream.at_end():
+        line = stream.peek().strip()
+        if line in SECTION_HEADERS and line != 'MOTIONS':
+            break
+        if line.startswith('Motion for character:'):
+            motion = Motion(char_id=int(line.split(':')[1].strip()))
+            motions.append(motion)
+            stream.pos += 1
+        elif motion is not None and line.startswith('Motion name:'):
+            motion.name = line.split(':', 1)[1].strip()
+            stream.pos += 1
+        elif motion is not None and line.startswith('Local PRS:'):
+            motion.local_prs = line.split(':')[1].strip().lower() in ('true', '1')
+            stream.pos += 1
+        elif motion is not None and line.startswith('CSID:'):
+            csid = int(line.split(':')[1].strip())
+            stream.pos += 1
+            nb_frames = 0
+            fl = stream.peek()
+            if fl and fl.strip().startswith('#frames:'):
+                nb_frames = int(fl.split(':')[1].strip())
+                stream.pos += 1
+            # Skip "(tx, ty, tz)" / "(qx qy qz qw)" legend lines
+            while not stream.at_end() and stream.peek().strip().startswith('('):
+                stream.pos += 1
+            frames = []
+            for _ in range(nb_frames):
+                t = stream.read_float_tuples(1, 3)
+                q = stream.read_float_tuples(1, 4)
+                if not t or not q:
+                    break
+                frames.append((t[0], q[0]))
+            motion.bones[csid] = frames
+        else:
+            stream.pos += 1
+
+    return motions
+
+
 # ─────────────────────────────────────────────
 # Top-level parser
 # ─────────────────────────────────────────────
@@ -791,6 +907,11 @@ def parse_flx(filepath):
 
     stream = LineStream(lines)
     scene = FLXScene()
+
+    for line in lines[:5]:
+        if 'FLEXPORTER' in line:
+            scene.has_banner = True
+            break
 
     while not stream.at_end():
         line = stream.peek().strip()
@@ -833,6 +954,9 @@ def parse_flx(filepath):
             stream.skip_blank()
             stream.skip_separator()
             scene.controllers = parse_controllers(stream)
+        elif line == 'MOTIONS':
+            stream.pos += 1
+            scene.motions = parse_motions(stream)
         else:
             stream.pos += 1
 

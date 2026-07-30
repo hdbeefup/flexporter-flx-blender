@@ -1,6 +1,5 @@
-"""FLX exporter — writes Blender scene to Flexporter .flx text format."""
+"""FLX exporter — writes the Blender scene to Flexporter .flx text format."""
 
-import os
 import bpy
 import bmesh
 
@@ -10,66 +9,194 @@ def flx_fmt(value):
     return f"{value:f}".replace('.', ',')
 
 
-def to_flx_coords(v):
-    """Pass through coordinates (D3D compliant=false: both Blender and FLX are Z-up)."""
-    return (v[0], v[1], v[2])
+def flx_quat(q):
+    """Blender Quaternion -> FLX (x, y, z, w) Max row-vector convention.
+
+    The importer conjugates file quats, so we write the conjugate back.
+    """
+    return (-q.x, -q.y, -q.z, q.w)
 
 
-def save(context, filepath, selected_only=False):
+def find_bsdf(bl_mat):
+    if not bl_mat.use_nodes:
+        return None
+    for node in bl_mat.node_tree.nodes:
+        if node.type == 'BSDF_PRINCIPLED':
+            return node
+    return None
+
+
+def linked_image_path(socket, through_bump=False):
+    """Image filepath feeding a BSDF socket (optionally via a Bump node)."""
+    if socket is None or not socket.links:
+        return None
+    node = socket.links[0].from_node
+    if through_bump and node.type == 'BUMP':
+        height = node.inputs.get('Height')
+        if height is None or not height.links:
+            return None
+        node = height.links[0].from_node
+    if node.type == 'TEX_IMAGE' and node.image:
+        return node.image.filepath_from_user() or node.image.name
+    return None
+
+
+def gather_corner_normals(mesh):
+    """Per-loop normals; corner normals are computed lazily on Blender 4.1+."""
+    if hasattr(mesh, 'corner_normals'):
+        return [tuple(cn.vector) for cn in mesh.corner_normals]
+    return [tuple(loop.normal) for loop in mesh.loops]
+
+
+def build_render_geometry(mesh, uv_layer, color_attr):
+    """Split mesh corners into FLX render-verts.
+
+    Returns (geom_indices, uv_pool, uv_indices, normals, colors, submeshes)
+    where submeshes is {material_index: [(rv0, rv1, rv2), ...]}. Corners are
+    keyed on (vertex, uv, normal[, color]) so seams and hard edges survive.
+    """
+    normals = gather_corner_normals(mesh)
+    corner_colors = None
+    point_colors = None
+    if color_attr is not None:
+        values = [tuple(c.color) for c in color_attr.data]
+        if color_attr.domain == 'CORNER':
+            corner_colors = values
+        else:
+            point_colors = values
+
+    rv_map = {}
+    rv_geom_indices = []
+    rv_uv_indices = []
+    rv_normals = []
+    rv_colors = []
+    uv_pool = []
+    uv_pool_map = {}
+    submeshes = {}
+
+    for tri in mesh.loop_triangles:
+        rv_tri = []
+        for corner in range(3):
+            vi = tri.vertices[corner]
+            li = tri.loops[corner]
+            uv = tuple(uv_layer.data[li].uv) if uv_layer else (0.0, 0.0)
+            normal = normals[li] if li < len(normals) else (0.0, 0.0, 1.0)
+            if corner_colors is not None:
+                color = corner_colors[li]
+            elif point_colors is not None:
+                color = point_colors[vi]
+            else:
+                color = None
+
+            key = (vi,
+                   round(uv[0], 5), round(uv[1], 5),
+                   round(normal[0], 4), round(normal[1], 4), round(normal[2], 4),
+                   None if color is None else tuple(round(c, 4) for c in color))
+            rv_idx = rv_map.get(key)
+            if rv_idx is None:
+                rv_idx = len(rv_geom_indices)
+                rv_map[key] = rv_idx
+                rv_geom_indices.append(vi)
+                uv_key = (round(uv[0], 5), round(uv[1], 5))
+                ui = uv_pool_map.get(uv_key)
+                if ui is None:
+                    ui = len(uv_pool)
+                    uv_pool_map[uv_key] = ui
+                    uv_pool.append(uv)
+                rv_uv_indices.append(ui)
+                rv_normals.append(normal)
+                if color is not None:
+                    rv_colors.append(color)
+            rv_tri.append(rv_idx)
+
+        submeshes.setdefault(tri.material_index, []).append(tuple(rv_tri))
+
+    return rv_geom_indices, uv_pool, rv_uv_indices, rv_normals, rv_colors, submeshes
+
+
+def write_wrapped_ints(f, values, per_line=64):
+    line_items = []
+    for v in values:
+        line_items.append(str(v))
+        if len(line_items) >= per_line:
+            f.write(' '.join(line_items) + ' \n')
+            line_items = []
+    if line_items:
+        f.write(' '.join(line_items) + ' \n')
+
+
+def save(context, filepath, selected_only=False, operator=None):
     """Main export function."""
+    def report(kind, msg):
+        if operator is not None:
+            operator.report({kind}, msg)
+
     depsgraph = context.evaluated_depsgraph_get()
 
-    # Collect mesh objects
     if selected_only:
-        objects = [o for o in context.selected_objects if o.type == 'MESH']
+        pool = context.selected_objects
     else:
-        objects = [o for o in context.scene.objects if o.type == 'MESH' and o.visible_get()]
+        pool = [o for o in context.scene.objects if o.visible_get()]
+    mesh_objects = [o for o in pool if o.type == 'MESH']
+    helper_objects = [o for o in pool if o.type == 'EMPTY']
 
-    if not objects:
+    if not mesh_objects:
+        report('ERROR', "Nothing to export: no visible mesh objects"
+                        + (" selected" if selected_only else " in the scene"))
         return {'CANCELLED'}
 
-    # Collect all materials and textures used
+    # Node IDs for every exported object (meshes + empties), 1-based
+    node_ids = {}
+    for obj in mesh_objects + helper_objects:
+        node_ids[obj] = len(node_ids) + 1
+
+    def node_prs(obj):
+        """(parent_id, position, quat, scale) — local when parent is exported."""
+        if obj.parent is not None and obj.parent in node_ids:
+            parent_id = node_ids[obj.parent]
+            matrix = obj.matrix_local
+        else:
+            parent_id = 0
+            matrix = obj.matrix_world
+        loc, rot, scale = matrix.decompose()
+        return parent_id, loc, flx_quat(rot), scale
+
+    # Collect materials and textures
     all_materials = {}  # blender_mat -> mat_id
     all_textures = {}   # image_path -> tex_id
-    mat_id_counter = 0
-    tex_id_counter = 0
-
-    for obj in objects:
+    for obj in mesh_objects:
         for slot in obj.material_slots:
             if slot.material and slot.material not in all_materials:
-                all_materials[slot.material] = mat_id_counter
-                mat_id_counter += 1
-                # Check for textures in material nodes
+                all_materials[slot.material] = len(all_materials)
                 if slot.material.use_nodes:
                     for node in slot.material.node_tree.nodes:
                         if node.type == 'TEX_IMAGE' and node.image:
-                            img_path = node.image.filepath_from_user()
+                            img_path = node.image.filepath_from_user() or node.image.name
                             if img_path and img_path not in all_textures:
-                                all_textures[img_path] = tex_id_counter
-                                tex_id_counter += 1
+                                all_textures[img_path] = len(all_textures)
 
     sep = '/' * 115
 
-    with open(filepath, 'w', encoding='latin-1') as f:
+    with open(filepath, 'w', encoding='latin-1', errors='replace') as f:
         f.write('// File created by FLEXPORTER\n')
         f.write('// Copyright (c) 2000 Pierre Terdiman\n')
         f.write('\n')
 
-        # General information
+        scn = context.scene
         f.write(f'{sep}\n')
         f.write('GENERAL INFORMATION\n')
-        f.write('First frame: 0\n')
-        f.write('Last frame: 0\n')
-        f.write('Frame rate: 30\n')
+        f.write(f'First frame: {scn.frame_start}\n')
+        f.write(f'Last frame: {scn.frame_end}\n')
+        f.write(f'Frame rate: {int(scn.render.fps)}\n')
         f.write('Ticks per frame: 160\n')
         f.write(f'Background color: {flx_fmt(0)} {flx_fmt(0)} {flx_fmt(0)}\n')
         f.write(f'Global ambient color: {flx_fmt(0.5)} {flx_fmt(0.5)} {flx_fmt(0.5)}\n')
-        f.write(f'Number of geom objects:      {len(objects)}\n')
+        f.write(f'Number of geom objects:      {len(mesh_objects)}\n')
         f.write('Number of derived objects:   0\n')
         f.write('Number of cameras:           0\n')
         f.write('Number of lights:            0\n')
         f.write('Number of shapes:            0\n')
-        f.write('Number of helpers:           0\n')
+        f.write(f'Number of helpers:           {len(helper_objects)}\n')
         f.write('Number of controllers:       0\n')
         f.write(f'Number of materials:         {len(all_materials)}\n')
         f.write(f'Number of texmaps:           {len(all_textures)}\n')
@@ -81,133 +208,50 @@ def save(context, filepath, selected_only=False):
         f.write('MESHES\n')
         f.write('\n')
 
-        node_id = 1
-        for obj in objects:
+        for obj in mesh_objects:
             eval_obj = obj.evaluated_get(depsgraph)
-            mesh = eval_obj.to_mesh()
+            eval_mesh = eval_obj.to_mesh()
 
-            # Triangulate
+            # Triangulate into a temporary mesh (never mutate the evaluated one)
             bm = bmesh.new()
-            bm.from_mesh(mesh)
+            bm.from_mesh(eval_mesh)
             bmesh.ops.triangulate(bm, faces=bm.faces)
+            mesh = bpy.data.meshes.new(f"__flx_export_{obj.name}")
             bm.to_mesh(mesh)
             bm.free()
+            eval_obj.to_mesh_clear()
 
             mesh.calc_loop_triangles()
 
-            # Gather vertex data
-            positions = []
-            for v in mesh.vertices:
-                positions.append(to_flx_coords(v.co))
-
-            # Gather UV data
+            positions = [tuple(v.co) for v in mesh.vertices]
             uv_layer = mesh.uv_layers.active
-            has_uvs = uv_layer is not None
+            color_attr = mesh.color_attributes.active_color if mesh.color_attributes else None
 
-            # Gather normals
-            mesh.calc_normals_split()
-            has_normals = True
+            (rv_geom_indices, uv_pool, rv_uv_indices, rv_normals, rv_colors,
+             submesh_map) = build_render_geometry(mesh, uv_layer, color_attr)
 
-            # Group triangles by material
-            submesh_map = {}  # mat_index -> list of (v0, v1, v2)
-            loop_uvs = {}     # loop_index -> (u, v)
-            loop_normals = {} # loop_index -> (nx, ny, nz)
-
-            for tri in mesh.loop_triangles:
-                mat_idx = tri.material_index
-                if mat_idx not in submesh_map:
-                    submesh_map[mat_idx] = []
-                submesh_map[mat_idx].append(tuple(tri.vertices))
-
-                for li in tri.loops:
-                    if has_uvs:
-                        uv = uv_layer.data[li].uv
-                        loop_uvs[li] = (uv[0], uv[1])
-                    n = mesh.loops[li].normal
-                    loop_normals[li] = to_flx_coords(n)
-
-            # Build consolidated geometry:
-            # render-verts = unique (position_index, uv, normal) combos
-            render_verts = []  # list of (pos_idx, uv, normal)
-            rv_map = {}        # (pos_idx, uv_rounded, normal_rounded) -> rv_index
-            rv_geom_indices = []
-            rv_uv_indices = []
-            rv_uvs_pool = []
-            rv_uvs_map = {}    # rounded_uv -> uv_pool_index
-            rv_normals = []
-
-            face_list = []     # per-submesh face lists using render-vert indices
-            submesh_defs = []  # (mat_id, face_count)
-
+            submesh_defs = []   # (flx_mat_id, faces)
             for mat_idx in sorted(submesh_map.keys()):
-                tris = submesh_map[mat_idx]
-                # Resolve material ID
                 if mat_idx < len(obj.material_slots) and obj.material_slots[mat_idx].material:
-                    bl_mat = obj.material_slots[mat_idx].material
-                    flx_mat_id = all_materials.get(bl_mat, -1)
+                    flx_mat_id = all_materials.get(obj.material_slots[mat_idx].material, -1)
                 else:
                     flx_mat_id = -1
+                submesh_defs.append((flx_mat_id, submesh_map[mat_idx]))
 
-                sm_faces = []
-                for tri_verts in tris:
-                    rv_indices = []
-                    for vi in tri_verts:
-                        pos = positions[vi]
-                        # Find the loop for this vertex in any triangle
-                        uv = (0.0, 0.0)
-                        normal = (0.0, 0.0, 1.0)
-                        for tri2 in mesh.loop_triangles:
-                            for k, lvi in enumerate(tri2.vertices):
-                                if lvi == vi:
-                                    li = tri2.loops[k]
-                                    if li in loop_uvs:
-                                        uv = loop_uvs[li]
-                                    if li in loop_normals:
-                                        normal = loop_normals[li]
-                                    break
-                            else:
-                                continue
-                            break
+            total_faces = sum(len(faces) for _mid, faces in submesh_defs)
+            parent_id, loc, quat, scale = node_prs(obj)
 
-                        # Round for dedup key
-                        key = (vi,
-                               round(uv[0], 5), round(uv[1], 5),
-                               round(normal[0], 4), round(normal[1], 4), round(normal[2], 4))
-
-                        if key not in rv_map:
-                            rv_idx = len(render_verts)
-                            rv_map[key] = rv_idx
-                            render_verts.append((vi, uv, normal))
-                            rv_geom_indices.append(vi)
-
-                            uv_key = (round(uv[0], 5), round(uv[1], 5))
-                            if uv_key not in rv_uvs_map:
-                                rv_uvs_map[uv_key] = len(rv_uvs_pool)
-                                rv_uvs_pool.append(uv)
-                            rv_uv_indices.append(rv_uvs_map[uv_key])
-
-                            rv_normals.append(normal)
-                        else:
-                            rv_idx = rv_map[key]
-
-                        rv_indices.append(rv_idx)
-
-                    sm_faces.append(tuple(rv_indices))
-
-                face_list.append(sm_faces)
-                submesh_defs.append((flx_mat_id, len(sm_faces)))
-
-            # Write GeomObject
             f.write(f'{sep}\n')
             f.write(f'GeomObject:   {obj.name}\n')
-            f.write(f'NodeID:       {node_id}\n')
-            f.write('ParentNodeID: 0\n')
+            f.write(f'NodeID:       {node_ids[obj]}\n')
+            f.write(f'ParentNodeID: {parent_id}\n')
             f.write('LinkID:       -1\n')
             f.write('IsInGroup:    false\n')
             f.write('\n')
-            f.write(f'Position:     {flx_fmt(0)}  {flx_fmt(0)}  {flx_fmt(0)}\n')
-            f.write(f'Rotation:     {flx_fmt(0)}  {flx_fmt(0)}  {flx_fmt(0)}  {flx_fmt(1)}\n')
-            f.write(f'Scale:        {flx_fmt(1)}  {flx_fmt(1)}  {flx_fmt(1)}\n')
+            f.write(f'Position:     {flx_fmt(loc.x)}  {flx_fmt(loc.y)}  {flx_fmt(loc.z)}\n')
+            f.write(f'Rotation:     {flx_fmt(quat[0])}  {flx_fmt(quat[1])}  '
+                    f'{flx_fmt(quat[2])}  {flx_fmt(quat[3])}\n')
+            f.write(f'Scale:        {flx_fmt(scale.x)}  {flx_fmt(scale.y)}  {flx_fmt(scale.z)}\n')
             f.write('WireColor:    0\n')
             f.write('Local PRS:    true\n')
             f.write('D3D compliant:false\n')
@@ -216,45 +260,40 @@ def save(context, filepath, selected_only=False):
             f.write(f'Pivot rotation:   {flx_fmt(0)}  {flx_fmt(0)}  {flx_fmt(0)}  {flx_fmt(1)}\n')
             f.write('\n')
 
-            total_faces = sum(d[1] for d in submesh_defs)
-            f.write(f'MAX native mesh data:\n')
+            f.write('MAX native mesh data:\n')
             f.write(f'{total_faces} faces\n')
             f.write(f'{len(positions)} vertices\n')
-            f.write(f'0 mapping coordinates\n')
-            f.write(f'0 vertex colors\n')
-            f.write(f'0 -> flags\n')
-            f.write(f'Parity is false.\n')
+            f.write(f'{len(uv_pool)} mapping coordinates\n')
+            f.write(f'{len(rv_colors)} vertex colors\n')
+            f.write('0 -> flags\n')
+            f.write('Parity is false.\n')
             f.write('\n')
 
-            # Write raw vertices (original mesh positions)
             f.write('Vertices:\n')
             for pos in positions:
                 f.write(f'{flx_fmt(pos[0])} {flx_fmt(pos[1])} {flx_fmt(pos[2])}\n')
             f.write('\n')
 
-            # Consolidation
             f.write('CONSOLIDATION\n')
             f.write('\n')
-
-            # Topology
             f.write('TOPOLOGY\n')
             f.write('\n')
             f.write(f'Nb faces:      {total_faces}\n')
             f.write(f'Nb submeshes:  {len(submesh_defs)}\n')
             f.write('\n')
 
-            for s_idx, (s_mat_id, s_fcount) in enumerate(submesh_defs):
+            for s_idx, (s_mat_id, s_faces) in enumerate(submesh_defs):
                 f.write(f'Submesh #{s_idx}\n')
                 f.write(f'Material ID:   {s_mat_id}\n')
-                f.write(f'SmGrps:        1\n')
-                f.write(f'NbFaces:       {s_fcount}\n')
-                f.write(f'NbVerts:       0\n')
-                f.write(f'NbSubstrips:   0\n')
+                f.write('SmGrps:        1\n')
+                f.write(f'NbFaces:       {len(s_faces)}\n')
+                f.write('NbVerts:       0\n')
+                f.write('NbSubstrips:   0\n')
                 f.write('\n')
 
-            for s_idx, sm_faces in enumerate(face_list):
-                f.write(f'Submesh #{s_idx} ({len(sm_faces)} faces)\n')
-                for face in sm_faces:
+            for s_idx, (_s_mat_id, s_faces) in enumerate(submesh_defs):
+                f.write(f'Submesh #{s_idx} ({len(s_faces)} faces)\n')
+                for face in s_faces:
                     f.write(f'{face[0]} {face[1]} {face[2]}\n')
                 f.write('\n')
 
@@ -262,75 +301,83 @@ def save(context, filepath, selected_only=False):
             f.write('(not available)\n')
             f.write('\n')
 
-            # Geometry
             f.write('GEOMETRY\n')
             f.write('\n')
             f.write(f'Nb GeomPts:    {len(positions)}\n')
-            f.write(f'Nb Verts:      {len(render_verts)}\n')
-            f.write(f'Nb TVerts:     {len(rv_uvs_pool)}\n')
+            f.write(f'Nb Verts:      {len(rv_geom_indices)}\n')
+            f.write(f'Nb TVerts:     {len(uv_pool)}\n')
             f.write('\n')
 
-            # Indexed geometry
             f.write('Indexed geometry:\n')
-            line_items = []
-            for gi in rv_geom_indices:
-                line_items.append(str(gi))
-                if len(line_items) >= 64:
-                    f.write(' '.join(line_items) + ' \n')
-                    line_items = []
-            if line_items:
-                f.write(' '.join(line_items) + ' \n')
+            write_wrapped_ints(f, rv_geom_indices)
             f.write('\n')
 
-            # Vertices
             f.write(f'Vertices: ({len(positions)})\n')
             for pos in positions:
                 f.write(f'{flx_fmt(pos[0])} {flx_fmt(pos[1])} {flx_fmt(pos[2])} \n')
             f.write('\n')
 
-            # Indexed UVWs
             f.write('Indexed UVWs:\n')
-            line_items = []
-            for ui in rv_uv_indices:
-                line_items.append(str(ui))
-                if len(line_items) >= 64:
-                    f.write(' '.join(line_items) + ' \n')
-                    line_items = []
-            if line_items:
-                f.write(' '.join(line_items) + ' \n')
+            write_wrapped_ints(f, rv_uv_indices)
             f.write('\n')
 
-            # UVW mappings
-            f.write(f'UVW mappings: ({len(rv_uvs_pool)})\n')
-            for uv in rv_uvs_pool:
+            f.write(f'UVW mappings: ({len(uv_pool)})\n')
+            for uv in uv_pool:
                 f.write(f'{flx_fmt(uv[0])} {flx_fmt(uv[1])} \n')
             f.write('\n')
 
-            # Vertex normals
             f.write(f'Vertex normals: ({len(rv_normals)})\n')
             for n in rv_normals:
                 f.write(f'{flx_fmt(n[0])} {flx_fmt(n[1])} {flx_fmt(n[2])} \n')
             f.write('\n')
 
-            # Local materials
+            if rv_colors:
+                f.write(f'Vertex colors: ({len(rv_colors)})\n')
+                for c in rv_colors:
+                    f.write(f'{flx_fmt(c[0])} {flx_fmt(c[1])} {flx_fmt(c[2])} \n')
+                f.write('\n')
+                f.write(f'Vertex alpha: ({len(rv_colors)})\n')
+                for c in rv_colors:
+                    alpha = c[3] if len(c) > 3 else 1.0
+                    f.write(f'{flx_fmt(alpha)}\n')
+                f.write('\n')
+
             f.write('MATERIALS\n')
             f.write('\n')
-            local_mats = set(d[0] for d in submesh_defs)
+            local_mats = sorted(set(mid for mid, _faces in submesh_defs))
             f.write(f'Nb materials:  {len(local_mats)}\n')
             f.write('\n')
-            for lm_idx, lm_id in enumerate(sorted(local_mats)):
+            for lm_idx, lm_id in enumerate(local_mats):
                 f.write(f'Material #{lm_idx}:\n')
                 f.write(f'    Material ID: {lm_id}\n')
                 f.write('\n')
 
-            eval_obj.to_mesh_clear()
-            node_id += 1
+            bpy.data.meshes.remove(mesh)
+
+        # Helpers (empties) — keeps hierarchy nodes addressable
+        if helper_objects:
+            f.write(f'{sep}\n')
+            f.write('HELPERS\n')
+            f.write('\n')
+            for obj in helper_objects:
+                parent_id, loc, quat, scale = node_prs(obj)
+                f.write(f'{sep}\n')
+                f.write(f'Helper:       {obj.name}\n')
+                f.write(f'NodeID:       {node_ids[obj]}\n')
+                f.write(f'ParentNodeID: {parent_id}\n')
+                f.write('\n')
+                f.write(f'Position:     {flx_fmt(loc.x)}  {flx_fmt(loc.y)}  {flx_fmt(loc.z)}\n')
+                f.write(f'Rotation:     {flx_fmt(quat[0])}  {flx_fmt(quat[1])}  '
+                        f'{flx_fmt(quat[2])}  {flx_fmt(quat[3])}\n')
+                f.write(f'Scale:        {flx_fmt(scale.x)}  {flx_fmt(scale.y)}  '
+                        f'{flx_fmt(scale.z)}\n')
+                f.write('Helper type: dummy object\n')
+                f.write('\n')
 
         # Global textures
         f.write(f'{sep}\n')
         f.write('TEXTURES\n')
         f.write('\n')
-
         for img_path, tex_id in all_textures.items():
             f.write(f'{sep}\n')
             f.write(f'Texture: {img_path}\n')
@@ -349,7 +396,6 @@ def save(context, filepath, selected_only=False):
             f.write(f'{flx_fmt(0)} {flx_fmt(0)} {flx_fmt(1)}\n')
             f.write(f'{flx_fmt(0)} {flx_fmt(0)} {flx_fmt(0)}\n')
             f.write('\n')
-
         f.write('\n')
 
         # Global materials
@@ -358,56 +404,45 @@ def save(context, filepath, selected_only=False):
         f.write('\n')
 
         for bl_mat, mat_id in all_materials.items():
+            bsdf = find_bsdf(bl_mat)
+
+            def tex_id_of(path):
+                return all_textures.get(path, -1) if path else -1
+
+            diffuse_tex_id = opacity_tex_id = bump_tex_id = -1
+            if bsdf is not None:
+                diffuse_tex_id = tex_id_of(linked_image_path(bsdf.inputs.get('Base Color')))
+                opacity_tex_id = tex_id_of(linked_image_path(bsdf.inputs.get('Alpha')))
+                bump_tex_id = tex_id_of(
+                    linked_image_path(bsdf.inputs.get('Normal'), through_bump=True))
+
             f.write(f'{sep}\n')
             f.write(f'Material: {bl_mat.name}\n')
             f.write(f'MaterialID:              {mat_id}\n')
-
-            # Find texture IDs from material nodes
-            diffuse_tex_id = -1
-            if bl_mat.use_nodes:
-                bsdf = None
-                for node in bl_mat.node_tree.nodes:
-                    if node.type == 'BSDF_PRINCIPLED':
-                        bsdf = node
-                        break
-
-                if bsdf:
-                    # Check Base Color input for image texture
-                    bc_input = bsdf.inputs.get('Base Color')
-                    if bc_input and bc_input.links:
-                        from_node = bc_input.links[0].from_node
-                        if from_node.type == 'TEX_IMAGE' and from_node.image:
-                            img_path = from_node.image.filepath_from_user()
-                            if img_path in all_textures:
-                                diffuse_tex_id = all_textures[img_path]
-
-            f.write(f'Ambient map ID:          -1\n')
+            f.write('Ambient map ID:          -1\n')
             f.write(f'Diffuse map ID:          {diffuse_tex_id}\n')
-            f.write(f'Specular map ID:         -1\n')
-            f.write(f'Shininess map ID:        -1\n')
-            f.write(f'Shining Strength map ID: -1\n')
-            f.write(f'SelfIllum map ID:        -1\n')
-            f.write(f'Opacity map ID:          -1\n')
-            f.write(f'Filter map ID:           -1\n')
-            f.write(f'Bump map ID:             -1\n')
-            f.write(f'Reflexion map ID:        -1\n')
-            f.write(f'Refraction map ID:       -1\n')
-            f.write(f'Displacement map ID:     -1\n')
+            f.write('Specular map ID:         -1\n')
+            f.write('Shininess map ID:        -1\n')
+            f.write('Shining Strength map ID: -1\n')
+            f.write('SelfIllum map ID:        -1\n')
+            f.write(f'Opacity map ID:          {opacity_tex_id}\n')
+            f.write('Filter map ID:           -1\n')
+            f.write(f'Bump map ID:             {bump_tex_id}\n')
+            f.write('Reflexion map ID:        -1\n')
+            f.write('Refraction map ID:       -1\n')
+            f.write('Displacement map ID:     -1\n')
 
-            # Coefficients
             for coeff_name in ['Ambient', 'Diffuse', 'Specular', 'Shininess',
                                'Shining Strength', 'Self Illum', 'Opacity',
                                'Filter', 'Bump', 'Reflexion', 'Refraction', 'Displacement']:
                 f.write(f'{coeff_name} Coeff:           {flx_fmt(1)}\n')
 
-            # Extract colors from Principled BSDF
             dc = (0.588, 0.588, 0.588)
             sc = (0.9, 0.9, 0.9)
             shininess = 0.1
             opacity = 1.0
-            two_sided = False
 
-            if bl_mat.use_nodes and bsdf:
+            if bsdf is not None:
                 bc = bsdf.inputs.get('Base Color')
                 if bc:
                     dc = tuple(bc.default_value[:3])
@@ -418,20 +453,20 @@ def save(context, filepath, selected_only=False):
                 if alpha:
                     opacity = alpha.default_value
 
-            two_sided = not bl_mat.use_backface_culling if hasattr(bl_mat, 'use_backface_culling') else False
+            two_sided = not getattr(bl_mat, 'use_backface_culling', True)
 
             f.write(f'Ambient Color:           {flx_fmt(dc[0])} {flx_fmt(dc[1])} {flx_fmt(dc[2])}\n')
             f.write(f'Diffuse Color:           {flx_fmt(dc[0])} {flx_fmt(dc[1])} {flx_fmt(dc[2])}\n')
             f.write(f'Specular Color:          {flx_fmt(sc[0])} {flx_fmt(sc[1])} {flx_fmt(sc[2])}\n')
             f.write(f'Filter Color:            {flx_fmt(0.5)} {flx_fmt(0.5)} {flx_fmt(0.5)}\n')
-            f.write(f'Shading:                 3\n')
-            f.write(f'Soften:                  false\n')
-            f.write(f'FaceMap:                 false\n')
+            f.write('Shading:                 3\n')
+            f.write('Soften:                  false\n')
+            f.write('FaceMap:                 false\n')
             f.write(f'TwoSided:                {"true" if two_sided else "false"}\n')
-            f.write(f'Wire:                    false\n')
-            f.write(f'WireUnits:               false\n')
-            f.write(f'FalloffOut:              false\n')
-            f.write(f'Transparency type:       2\n')
+            f.write('Wire:                    false\n')
+            f.write('WireUnits:               false\n')
+            f.write('FalloffOut:              false\n')
+            f.write('Transparency type:       2\n')
             f.write(f'Shininess:               {flx_fmt(shininess)}\n')
             f.write(f'ShiningStrength:         {flx_fmt(0)}\n')
             f.write(f'SelfIllum:               {flx_fmt(0)}\n')
@@ -444,9 +479,10 @@ def save(context, filepath, selected_only=False):
             f.write(f'Sliding Friction:        {flx_fmt(0)}\n')
             f.write('\n')
 
-        # Empty controllers section
         f.write(f'{sep}\n')
         f.write('CONTROLLERS\n')
         f.write('\n')
 
+    report('INFO', f"FLX export: {len(mesh_objects)} meshes, "
+                   f"{len(helper_objects)} helpers, {len(all_materials)} materials")
     return {'FINISHED'}
