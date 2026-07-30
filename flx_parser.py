@@ -714,12 +714,14 @@ def parse_camera(stream):
             vals = flx_floats(line.split(':', 1)[1])
             if len(vals) >= 3:
                 xform.scale = tuple(vals[:3])
-        elif line.startswith('FOV:'):
+        elif line.startswith('FOV:') or line.startswith('Field Of View:'):
             cam.fov = flx_float(line.split(':')[1].strip())
         elif line.startswith('Near clip:'):
             cam.near_clip = flx_float(line.split(':')[1].strip())
         elif line.startswith('Far clip:'):
             cam.far_clip = flx_float(line.split(':')[1].strip())
+        elif line.startswith('Type:') and 'ortho' in line.lower():
+            cam.ortho = True
         elif line.startswith('Ortho') and 'true' in line.lower():
             cam.ortho = True
         stream.pos += 1
@@ -759,16 +761,31 @@ def parse_light(stream):
                 xform.scale = tuple(vals[:3])
         elif line.startswith('Light type:'):
             light.light_type = line.split(':')[1].strip().lower()
+        elif line.startswith('Type:'):
+            # SDK-style: "Type: omnidirectional light" etc.
+            val = line.split(':', 1)[1].strip().lower()
+            if 'omni' in val:
+                light.light_type = 'omni'
+            elif 'targeted spot' in val:
+                light.light_type = 'tspot'
+            elif 'free spot' in val:
+                light.light_type = 'fspot'
+            elif 'targeted directional' in val:
+                light.light_type = 'tdir'
+            elif 'directional' in val:
+                light.light_type = 'dir'
         elif line.startswith('Color:'):
             vals = flx_floats(line.split(':', 1)[1])
             if len(vals) >= 3:
                 light.color = tuple(vals[:3])
-        elif line.startswith('Intensity:'):
+        elif line.startswith('Intensity'):
             light.intensity = flx_float(line.split(':')[1].strip())
         elif line.startswith('HotSpot:') or line.startswith('Hotspot:'):
             light.hotspot = flx_float(line.split(':')[1].strip())
         elif line.startswith('Falloff:') or line.startswith('Fallsize:'):
             light.falloff = flx_float(line.split(':')[1].strip())
+        elif line == '(Cast shadows)':
+            light.cast_shadows = True
         elif line.startswith('Cast shadows:') or line.startswith('CastShadows:'):
             light.cast_shadows = 'true' in line.split(':')[1].strip().lower()
         stream.pos += 1

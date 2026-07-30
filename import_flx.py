@@ -331,6 +331,13 @@ def build_armature(context, collection, char_id, skeleton_pairs, csid_nodes,
         bpy.ops.object.mode_set(mode='OBJECT')
         context.view_layer.objects.active = prev_active
 
+    # Stash FLX identifiers so a later export can round-trip the character
+    arm_obj['flx_char_id'] = char_id
+    for csid, name in bone_names.items():
+        bone = arm_data.bones.get(name)
+        if bone is not None:
+            bone['flx_csid'] = csid
+
     return arm_obj, rest, bone_names
 
 

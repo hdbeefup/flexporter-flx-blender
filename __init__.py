@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Flexporter FLX format",
     "author": "",
-    "version": (1, 1, 0),
+    "version": (1, 2, 0),
     "blender": (4, 2, 0),
     "location": "File > Import/Export",
     "description": "Import/Export Flexporter .flx 3D files",

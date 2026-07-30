@@ -31,6 +31,19 @@ Notes on format semantics (verified against the Flexporter 1.18 SDK source):
 
 - Triangulated meshes with per-corner render-vertex splitting (UV seams and hard
   edges survive round-trips), object transforms and parent hierarchy, empties as
-  helpers, materials with diffuse/opacity/bump map references, vertex colors.
+  helpers, materials with diffuse/opacity/bump map references, vertex colors
+- Cameras (perspective/ortho, FOV, clip planes) and lights (omni/spot/directional,
+  color, intensity, hotspot/falloff)
+- Sampled PRS object animation (CONTROLLERS section, one sample per scene frame)
+- **Skinned characters**: any mesh with an Armature modifier exports as a
+  `(Skin)` record (weights from vertex groups, offset vectors in bone space,
+  zeroed consolidated vertices as Flexporter does), the armature's bones as
+  `(Skeleton object)` node records, and the armature's animation as a MOTIONS
+  block. CSIDs/CharIDs stashed by the importer are preserved on round-trip.
 
-Not yet exported: cameras, lights, animation, skinning.
+Verified by round-trip tests (import → export → re-import): character
+deformation bounding boxes match per-frame, object animation world positions
+match to <0.001, camera/light parameters exact.
+
+Not yet handled: keyframed (non-sampled) controllers, instances, SHAPES,
+space warps, morph targets — none of which appear in any known FLX file.
